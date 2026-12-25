@@ -1,0 +1,54 @@
+// Made from Protobuf definitions by xl-proto.
+from "std" import String, Vec, Option, Box
+from "github.com/hasirciogluhq/xl-ulak" import ulak
+
+@ulak(package = "shop.v1")
+export enum State: i32 {
+    Unspecified = 0
+    Open = 1
+    Paid = 2
+}
+
+@ulak(name = "Order_Line", package = "shop.v1")
+export class OrderLine {
+    @field(1) sku: String
+    @field(2) count: u32
+    @field(3) price: Option<f64>
+    @field(4) parts: Vec<OrderLine>
+}
+
+@ulak(name = "Order_BySkuEntry", package = "shop.v1")
+export class OrderBySkuEntry {
+    @field(1) key: String
+    @field(2) value: OrderLine
+}
+
+export type OrderPaymentRefundOf = Box<Order>
+
+@ulak(bytes = "Token", zigzag = "Credit")
+export enum OrderPayment {
+    None
+    Card(String)
+    Token(String)
+    Credit(i64)
+    RefundOf(OrderPaymentRefundOf)
+}
+
+@ulak(package = "shop.v1", reserved = "3, 8-10")
+export class Order {
+    @field(1) id: u64
+    @field(2) state: State
+    @field(4) lines: Vec<OrderLine>
+    @field(5, name = "by_sku", map) bySku: Vec<OrderBySkuEntry>
+    @oneof(6, 7, 11, 12) payment: OrderPayment
+    @field(13, zigzag, expanded, deprecated) moves: Vec<i32>
+    @field(14) created: Option<Timestamp>
+    @field(15) parent: Option<Box<Order>>
+    @field(16, name = "type") type_: bool
+}
+
+@ulak(package = "google.protobuf")
+export class Timestamp {
+    @field(1) seconds: i64
+    @field(2) nanos: i32
+}

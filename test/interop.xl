@@ -1,0 +1,257 @@
+// The Xlang half of test/interop.py, which holds this package against the Protobuf library of Google.
+//
+//   interop proto               the `.proto` text of the messages
+//   interop make rounds seed    one message in hexadecimal per line, some of them broken
+//   interop check file          the lines of Python, `input output`, where output is `bad` or what Python wrote again
+from "std" import String, Vec, Option, Result, Box, boxOf, format, print
+from "std/io" import fsReadAllString
+from "std/str" import fromC
+from "std/str/num" import toU64
+from "../src/testing" import hex, unhex
+from "github.com/hasirciogluhq/xl-ulak" import ulak, create, modelOf, Unknown, Problem, Catalog, Record
+from "github.com/hasirciogluhq/xl-proto" import protoEncode, protoDecode, protoEncodeRecord, protoDecodeRecord, protoFiles
+
+@ulak(package = "peer.v1")
+enum Level: i32 {
+    Low = 0
+    High = 3
+    Below = -1
+}
+
+@ulak(package = "peer.v1")
+class Leaf {
+    @field(1) text: String
+    @field(2) level: Level
+    @field(3) five: i32
+    @field(7) children: Vec<Leaf>
+}
+
+@ulak(bytes = "Raw", fixed = "Tick", zigzag = "Step")
+enum Pick {
+    None
+    Number(i64)
+    Word(String)
+    Leaf(Leaf)
+    Raw(String)
+    Tick(u32)
+    Step(i32)
+}
+
+@ulak(package = "peer.v1")
+class WordsEntry {
+    @field(1) key: String
+    @field(2) value: i32
+}
+
+@ulak(package = "peer.v1")
+class Root {
+    @field(1) a: i32
+    @field(2) b: u32
+    @field(3) c: i64
+    @field(4) d: u64
+    @field(5) e: bool
+    @field(6) f: f32
+    @field(7) g: f64
+    @field(8, fixed) h: u32
+    @field(9, fixed) i: i64
+    @field(10) j: String
+    @field(11, bytes) k: String
+    @field(12) l: Option<Leaf>
+    @field(13, zigzag) m: i32
+    @field(14) n: Vec<Leaf>
+    @field(15) o: Vec<u32>
+    @field(16) p: Vec<bool>
+    @field(17, fixed) q: Vec<i32>
+    @field(18) r: Vec<String>
+    @field(19) s: Vec<Level>
+    @field(20) t: Vec<f64>
+    @oneof(21, 22, 23, 24, 25, 26) u: Pick
+    @field(27) v: Option<bool>
+    @field(28, zigzag, expanded) w: Vec<i64>
+    @field(29, value = 7) x: i32
+    @field(30) y: Option<Box<Root>>
+    @field(31, map) z: Vec<WordsEntry>
+    @unknown rest: Unknown
+}
+
+class Random {
+    state: u64
+
+    fn init(self, seed: u64) { self.state = seed * 2 + 1 }
+
+    fn next(self) -> u64 {
+        self.state = self.state ^ self.state << 13
+        self.state = self.state ^ self.state >> 7
+        self.state = self.state ^ self.state << 17
+        return self.state
+    }
+
+    fn below(self, n: u64) -> u64 { return self.next() % n }
+
+    /// Small, large and negative numbers alike.
+    fn number(self) -> u64 {
+        local v = self.next() >> self.below(64)
+        return self.below(4) == 0 ? 0 - v : v
+    }
+
+    fn word(self) -> String {
+        local out = String()
+        for i in 0..self.below(self.below(20) == 0 ? 300 : 6) { out.push(b'a' + self.below(26) as u8) }
+        return out
+    }
+}
+
+fn leaf(r: *Random, depth: u32) -> Leaf {
+    local v = create<Leaf>()
+    v.text = r.word()
+    v.level = r.below(2) == 0 ? Level.High : Level.Below
+    v.five = r.number() as i32
+    if depth > 0 {
+        for i in 0..r.below(3) { v.children.push(leaf(r, depth - 1)) }
+    }
+    return v
+}
+
+fn root(r: *Random, depth: u32) -> Root {
+    local v = create<Root>()
+    if r.below(2) == 0 { v.a = r.number() as i32 }
+    if r.below(2) == 0 { v.b = r.number() as u32 }
+    if r.below(2) == 0 { v.c = r.number() as i64 }
+    if r.below(2) == 0 { v.d = r.number() }
+    v.e = r.below(2) == 0
+    v.f = r.below(1000) as f32 / 8.0
+    v.g = r.below(3) == 0 ? 0.0 : r.below(100000) as f64 / 7.0
+    v.h = r.number() as u32
+    v.i = r.below(2) == 0 ? 0 as i64 : r.number() as i64
+    v.j = r.word()
+    v.k = String(r.below(4) as usize, r.next() as u8)
+    if r.below(2) == 0 { v.l = Option.Some(leaf(r, 2)) }
+    v.m = r.number() as i32
+    for i in 0..r.below(3) {
+        v.n.push(leaf(r, 2))
+        v.o.push(r.number() as u32)
+        v.p.push(r.below(2) == 0)
+        v.q.push(r.number() as i32)
+        v.r.push(r.word())
+        v.s.push(r.below(2) == 0 ? Level.Low : Level.High)
+        v.t.push(r.below(100) as f64)
+        v.w.push(r.number() as i64)
+    }
+    local pick = r.below(7)
+    if pick == 1 { v.u = Pick.Number(r.number() as i64) }
+    if pick == 2 { v.u = Pick.Word(r.word()) }
+    if pick == 3 { v.u = Pick.Leaf(leaf(r, 1)) }
+    if pick == 4 { v.u = Pick.Raw(String(3, r.next() as u8)) }
+    if pick == 5 { v.u = Pick.Tick(r.number() as u32) }
+    if pick == 6 { v.u = Pick.Step(r.number() as i32) }
+    if r.below(2) == 0 { v.v = Option.Some(r.below(2) == 0) }
+    if r.below(2) == 0 { v.x = r.below(2) as i32 }
+    if depth > 0 && r.below(3) == 0 { v.y = Option.Some(boxOf(root(r, depth - 1))) }
+    if r.below(3) == 0 {
+        local entry = WordsEntry()
+        entry.key = String("key")
+        entry.value = r.below(100) as i32 + 1
+        v.z.push(entry)
+    }
+    return v
+}
+
+fn broken(r: *Random, input: *String) -> String {
+    local out = input.clone()
+    for i in 0..r.below(3) + 1 {
+        if out.length() < 2 { return out }
+        local at = r.below(out.length() as u64) as usize
+        local kind = r.below(5)
+        if kind == 0 { out.ptr[at] = r.next() as u8 }
+        if kind == 1 { out.ptr[at] = out.at(at) ^ (1 as u8 << r.below(8) as u8) }
+        if kind == 2 { out = out.slice(0, at) }
+        if kind == 3 { out = out.splice(at, at, &String(1, r.next() as u8)) }
+        if kind == 4 { out = out.splice(at, at + 1, &String()) }
+    }
+    return out
+}
+
+/// Some values in words, which test/interop.py makes in the same way from what it read.
+fn words(v: *Root) -> String {
+    local out = format("{},{},{},{},{},{},{},{},{}", v.a, v.b, v.c, v.d, v.e ? 1 : 0, v.h, v.i, v.m, hex(&v.k).asStr())
+    for x in v.w { out.append(format(",{}", *x)) }
+    switch v.u {
+        case Pick.Tick(x) { out.append(format(",tick {}", x)) }
+        case Pick.Step(x) { out.append(format(",step {}", x)) }
+        case Pick.Number(x) { out.append(format(",number {}", x)) }
+        default { }
+    }
+    return out
+}
+
+fn check(lines: *String) -> i32 {
+    local good = 0
+    local bad = 0
+    for line in lines.lines() {
+        local parts = line.split(" ")
+        local input = unhex(parts.get(0).asStr())
+        local mine = protoDecode<Root>(&input)
+        if parts.get(1).equals("bad") {
+            if mine.isOk() {
+                print(format("FAIL Python refuses {}\n", parts.get(0).asStr()).asStr())
+                return 1
+            }
+            bad++
+            continue
+        }
+        switch mine {
+            case Result.Err(p) {
+                print(format("FAIL {} in {}\n", p.text().asStr(), parts.get(0).asStr()).asStr())
+                return 1
+            }
+            case Result.Ok(v) {
+                // The same bytes again, when both read what Python wrote.
+                local theirs = protoDecode<Root>(&unhex(parts.get(1).asStr()))
+                if theirs.isErr() || !protoEncode(&theirs.unwrap()).equals(&protoEncode(&v)) {
+                    print(format("FAIL another message in {}\n  mine   {}\n  python {}\n", parts.get(0).asStr(), hex(&protoEncode(&v)).asStr(), parts.get(1).asStr()).asStr())
+                    return 1
+                }
+                local said = words(&v).replaceAll(" ", "_")
+                if !said.equals(parts.get(2)) {
+                    print(format("FAIL {} is {} in Python\n", said.asStr(), parts.get(2).asStr()).asStr())
+                    return 1
+                }
+            }
+        }
+        good++
+    }
+    print(format("{} messages are the same in Python, {} are refused by both\n", good, bad).asStr())
+    return 0
+}
+
+fn numberArg(argc: i32, argv: **u8, i: i32, fallback: u64) -> u64 {
+    local n = fallback
+    if argc > i { toU64(&String(fromC(argv[i])), &n) }
+    return n
+}
+
+@entry fn main(argc: i32, argv: **u8) -> i32 {
+    local mode = argc > 1 ? String(fromC(argv[1])) : String()
+    if mode.equals("proto") {
+        local catalog = modelOf<Root>()
+        for f in protoFiles(&catalog) { print(f.text.asStr()) }
+        return 0
+    }
+    if mode.equals("make") {
+        local r = Random(numberArg(argc, argv, 3, 1))
+        for i in 0..numberArg(argc, argv, 2, 1000) {
+            local bytes = protoEncode(&root(&r, 1))
+            if i % 2 == 1 {
+                // Without a map: Python joins the entries with one key, and this package leaves them as they came.
+                local v = root(&r, 0)
+                v.z.clear()
+                bytes = broken(&r, &protoEncode(&v))
+            }
+            print(hex(&bytes).asStr())
+            print("\n")
+        }
+        return 0
+    }
+    if mode.equals("check") && argc > 2 { return check(&fsReadAllString(argv[2])) }
+    return 2
+}

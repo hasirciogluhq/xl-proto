@@ -1,0 +1,99 @@
+// Names in the style of each side: `STATE_OPEN` in a `.proto` file, `Open` and `userName` in Xlang.
+from "std" import String, Vec
+
+fn isLower(c: u8) -> bool { return c >= b'a' && c <= b'z' }
+fn isUpper(c: u8) -> bool { return c >= b'A' && c <= b'Z' }
+fn isDigit(c: u8) -> bool { return c >= b'0' && c <= b'9' }
+
+/// The words of `userName`, `UserName`, `user_name`, `USER_NAME` and `HTTPCode`, in lower case.
+fn words(s: str) -> Vec<String> {
+    local out = Vec<String>()
+    local word = String()
+    for c, i in s {
+        local starts = false
+        if isUpper(c) && i > 0 {
+            local before = s[i - 1]
+            starts = isLower(before) || isDigit(before) || (isUpper(before) && i + 1 < s.len && isLower(s[i + 1]))
+        }
+        if (starts || c == b'_') && word.length() > 0 {
+            out.push(word)
+            word = String()
+        }
+        if c != b'_' { word.push(isUpper(c) ? c + 32 : c) }
+    }
+    if word.length() > 0 { out.push(word) }
+    return out
+}
+
+/// `USER_NAME`
+export fn upperSnake(s: str) -> String {
+    local out = String()
+    for w, i in words(s) {
+        if i > 0 { out.push(b'_') }
+        out.append(w.toUpperAscii())
+    }
+    return out
+}
+
+/// `UserName`
+export fn pascal(s: str) -> String {
+    local out = String()
+    for w in words(s) {
+        out.append(w.slice(0, 1).toUpperAscii())
+        out.append(w.slice(1, w.length() - 1))
+    }
+    return out
+}
+
+/// `userName`
+export fn camel(s: str) -> String {
+    local p = pascal(s)
+    if p.length() == 0 { return p }
+    local out = p.slice(0, 1).toLowerAscii()
+    out.append(p.slice(1, p.length() - 1))
+    return out
+}
+
+/// `name`, or `name2`, `name3`, ... when it is taken. The answer is added to `taken`.
+export fn unique(taken: *Vec<String>, name: *String) -> String {
+    local out = name.clone()
+    for local n = 2; has(taken, out.asStr()); n++ {
+        out = name.clone()
+        if isDigit(name.at(name.length() - 1)) { out.push(b'_') }
+        out.push(b'0' + (n / 10 % 10) as u8)
+        if n < 10 { out = out.slice(0, out.length() - 1) }
+        out.push(b'0' + (n % 10) as u8)
+    }
+    taken.push(out.clone())
+    return out
+}
+
+export fn has(list: *Vec<String>, s: str) -> bool {
+    for x in *list {
+        if x.equals(s) { return true }
+    }
+    return false
+}
+
+/// True when `s` is one of the words in `list`, which have spaces between them.
+export fn among(list: str, s: str) -> bool {
+    for w in String(list).split(" ") {
+        if w.equals(s) { return true }
+    }
+    return false
+}
+
+#if test
+from "testing" import same
+
+@test fn styles() {
+    same(upperSnake("HTTPCode2Go").asStr(), "HTTP_CODE2_GO")
+    same(upperSnake("USER_NAME").asStr(), "USER_NAME")
+    same(pascal("user_name").asStr(), "UserName")
+    same(camel("by_sku").asStr(), "bySku")
+    same(camel("userName").asStr(), "userName")
+    local taken = String("Open").split(" ")
+    same(unique(&taken, &String("Open")).asStr(), "Open2")
+    same(unique(&taken, &String("Open")).asStr(), "Open3")
+}
+#endif

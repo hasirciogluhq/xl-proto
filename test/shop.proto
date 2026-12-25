@@ -1,0 +1,45 @@
+// What `examples/convert.xl` turns into shop.xl, which the tests use.
+syntax = "proto3";
+package shop.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "example.com/shop;shop";
+
+enum State {
+  STATE_UNSPECIFIED = 0;
+  STATE_OPEN = 1;
+  STATE_PAID = 2;
+}
+
+/* An order with its lines. */
+message Order {
+  reserved 3, 8 to 10;
+  reserved "old_name";
+
+  message Line {
+    string sku = 1;
+    uint32 count = 2;
+    optional double price = 3;
+    repeated Line parts = 4;
+  }
+
+  uint64 id = 1;
+  State state = 2;
+  repeated Line lines = 4;
+  map<string, Line> by_sku = 5;
+  oneof payment {
+    string card = 6;
+    bytes token = 7;
+    sint64 credit = 11;
+    Order refund_of = 12;
+  }
+  repeated sint32 moves = 13 [packed = false, deprecated = true];
+  google.protobuf.Timestamp created = 14;
+  optional Order parent = 15;
+  bool type = 16 [(my.option) = { a: "]" b: [1, 2] }];
+}
+
+service Shop {
+  rpc Get (Order) returns (Order) { option deprecated = true; }
+}

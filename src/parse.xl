@@ -1,0 +1,620 @@
+// `.proto` files into definitions (https://protobuf.dev/reference/protobuf/proto3-spec/). Only proto3: proto2 and editions have
+// groups, required fields and defaults that mean something else.
+//
+// A message in a message has no name of its own here: `Outer.Inner` becomes `Outer_Inner`. Options other than `packed` and
+// `deprecated`, services and extensions are passed over.
+from "std" import String, Vec, Option, Result, format
+from "github.com/hasirciogluhq/xl-ulak" import Catalog, Ulak, Type, Kind, Problem, ProblemKind, namedType, ZIGZAG, FIXED, BYTES, EXPANDED, MAX_FIELD
+from "text" import ProtoFile
+from "names" import pascal
+from "known" import knownFile
+
+/// Messages inside each other in a file.
+const MAX_NESTING: u32 = 64
+
+enum Token: u32 {
+    End = 0
+    Name
+    Number
+    Text
+    /// One character, in `text`.
+    Sign
+}
+
+/// A message or an enum: the name in its file, `app.v1.Outer.Inner`, and the name in the catalog.
+class Symbol {
+    name: String
+    full: String
+    isEnum: bool
+
+    fn init(self, name: *String, full: String, isEnum: bool) {
+        self.name = name.clone()
+        self.full = full
+        self.isEnum = isEnum
+    }
+}
+
+/// The names of the definitions of a file are looked up when every file is read.
+class Pending {
+    /// Where the message stands in the names, for `Address` inside `app.v1.User`.
+    scope: String
+    model: Ulak
+    path: String
+    /// The entry of a map, whose parts are always there.
+    entry: bool
+
+    fn init(self, scope: *String, path: *String, model: Ulak, entry: bool) {
+        self.scope = scope.clone()
+        self.path = path.clone()
+        self.model = model
+        self.entry = entry
+    }
+}
+
+class Parser {
+    files: *Vec<ProtoFile>
+    path: String
+    src: String
+    at: usize
+    token: Token
+    text: String
+    /// Where the current token starts.
+    start: usize
+    package: String
+    seen: Vec<String>
+    symbols: Vec<Symbol>
+    pending: Vec<Pending>
+    failed: bool
+    problem: Problem
+
+    fn init(self, files: *Vec<ProtoFile>) {
+        self.files = files
+        self.path = String()
+        self.src = String()
+        self.at = 0
+        self.token = Token.End
+        self.text = String()
+        self.start = 0
+        self.package = String()
+        self.seen = Vec<String>()
+        self.symbols = Vec<Symbol>()
+        self.pending = Vec<Pending>()
+        self.failed = false
+        self.problem = Problem(ProblemKind.BadDefinition, "")
+    }
+
+    /// `app/user.proto:12:5: message`
+    fn fail(self, message: String) {
+        if self.failed { return }
+        self.failed = true
+        local line = 1
+        local column = 1
+        for i in 0..self.start {
+            column++
+            if self.src.at(i) == b'\n' {
+                line++
+                column = 1
+            }
+        }
+        self.problem = Problem(ProblemKind.BadDefinition, message.asStr())
+        self.problem.path = format("{}:{}:{}", self.path.asStr(), line, column)
+        self.problem.offset = self.start
+        self.token = Token.End
+    }
+
+    fn peek(self, i: usize) -> u8 { return self.at + i < self.src.length() ? self.src.at(self.at + i) : 0 }
+
+    fn space(self) {
+        while self.at < self.src.length() {
+            local c = self.peek(0)
+            if c == b'/' && self.peek(1) == b'/' {
+                while self.at < self.src.length() && self.peek(0) != b'\n' { self.at++ }
+            } else if c == b'/' && self.peek(1) == b'*' {
+                self.start = self.at
+                self.at += 2
+                while self.at < self.src.length() && !(self.peek(0) == b'*' && self.peek(1) == b'/') { self.at++ }
+                if self.at >= self.src.length() { return self.fail(String("the comment does not end")) }
+                self.at += 2
+            } else if c == b' ' || (c >= 9 && c <= 13) {
+                self.at++
+            } else {
+                return
+            }
+        }
+    }
+
+    fn next(self) {
+        if self.failed { return }
+        self.space()
+        self.text.clear()
+        self.start = self.at
+        if self.failed || self.at >= self.src.length() {
+            self.token = Token.End
+            return
+        }
+        local c = self.peek(0)
+        if isLetter(c) || isDigit(c) || (c == b'.' && isDigit(self.peek(1))) {
+            self.token = isLetter(c) ? Token.Name : Token.Number
+            while isLetter(self.peek(0)) || isDigit(self.peek(0)) || (self.token == Token.Number && self.peek(0) == b'.') {
+                self.text.push(self.peek(0))
+                self.at++
+            }
+            return
+        }
+        self.at++
+        if c == b'"' || c == b'\'' {
+            self.token = Token.Text
+            while self.peek(0) != c {
+                // An escape matters only in options, which are not read; the character behind it must not end the text.
+                if self.peek(0) == b'\\' { self.at++ }
+                if self.at >= self.src.length() || self.peek(0) == b'\n' { return self.fail(String("the text does not end")) }
+                self.text.push(self.peek(0))
+                self.at++
+            }
+            self.at++
+            return
+        }
+        self.token = Token.Sign
+        self.text.push(c)
+    }
+
+    fn is(self, s: str) -> bool { return self.token != Token.Text && self.text.equals(s) && !self.failed }
+
+    /// Passes `s` when it is next.
+    fn take(self, s: str) -> bool {
+        if !self.is(s) { return false }
+        self.next()
+        return true
+    }
+
+    fn need(self, s: str) {
+        if !self.take(s) { self.unexpected(format("`{}`", s).asStr()) }
+    }
+
+    fn unexpected(self, wanted: str) {
+        if self.token == Token.End { return self.fail(format("expected {}, but the file ends", wanted)) }
+        self.fail(format("expected {}, not `{}`", wanted, self.text.asStr()))
+    }
+
+    fn name(self) -> String {
+        if self.token != Token.Name { self.unexpected("a name") }
+        local out = self.text.clone()
+        self.next()
+        return out
+    }
+
+    /// `app.v1.User`, and `.app.v1.User` for a type.
+    fn path(self) -> String {
+        local out = String()
+        if self.take(".") { out.push(b'.') }
+        out.append(self.name())
+        while self.take(".") {
+            out.push(b'.')
+            out.append(self.name())
+        }
+        return out
+    }
+
+    /// A whole number: `12`, `0x0c`, `014`.
+    fn whole(self, most: u64) -> u64 {
+        local (v, base) = (0 as u64, 10 as u64)
+        local s = self.text.clone()
+        local i: usize = 0
+        if self.token != Token.Number {
+            self.unexpected("a number")
+            return 0
+        }
+        if s.length() > 1 && s.at(0) == b'0' {
+            base = s.at(1) == b'x' || s.at(1) == b'X' ? 16 : 8
+            i = base == 16 ? 2 : 1
+        }
+        if i >= s.length() { self.unexpected("a whole number") }
+        for k in i..s.length() {
+            local c = s.at(k)
+            local d = (isDigit(c) ? c - b'0' : (c | 32) >= b'a' && (c | 32) <= b'f' ? (c | 32) - b'a' + 10 : 99) as u64
+            if d >= base {
+                self.unexpected("a whole number")
+                return 0
+            }
+            v = v * base + d
+            if v > most {
+                self.fail(format("the number is larger than {}", most))
+                return 0
+            }
+        }
+        self.next()
+        return v
+    }
+
+    /// Passes everything up to a `;` or over a block `{ ... }`.
+    fn pass(self) {
+        local depth = 0
+        while !self.failed {
+            if self.token == Token.End { return self.unexpected("`;`") }
+            local open = self.is("{")
+            local close = self.is("}")
+            local end = self.is(";") && depth == 0
+            if open { depth++ }
+            if close { depth-- }
+            if depth < 0 { return self.unexpected("`;`") }
+            self.next()
+            if end || (close && depth == 0) { return }
+        }
+    }
+
+    /// `option name = value;`: a value in braces may have a `;` behind it.
+    fn passOption(self) {
+        while !self.failed && !self.is("=") {
+            if self.token == Token.End || self.is(";") { return self.unexpected("`=`") }
+            self.next()
+        }
+        self.pass()
+        self.take(";")
+    }
+
+    /// The text of a file, one of the caller's or a built-in one.
+    fn textOf(self, path: str) -> Option<String> {
+        for f in *self.files {
+            if f.path.equals(path) { return Option.Some(f.text.clone()) }
+        }
+        local text = knownFile(path)
+        if text.length() == 0 { return Option.None }
+        return Option.Some(text)
+    }
+
+    /// Reads the file `path` once, and then what it imports.
+    fn file(self, path: str) {
+        for p in self.seen {
+            if p.equals(path) { return }
+        }
+        self.seen.push(String(path))
+        self.path = String(path)
+        self.src = self.textOf(path).unwrapOr(String())
+        self.at = 0
+        self.start = 0
+        self.package = String()
+        if self.src.startsWith("\xef\xbb\xbf") { self.at = 3 }
+        self.next()
+        self.syntax()
+        local imports = Vec<String>()
+        while !self.failed && self.token != Token.End { self.statement(&imports) }
+        for i in imports { self.file(i.asStr()) }
+    }
+
+    fn syntax(self) {
+        if self.is("edition") { return self.fail(String("only `syntax = \"proto3\";` is read, not editions")) }
+        if !self.take("syntax") { return self.fail(String("the first statement must be `syntax = \"proto3\";`")) }
+        self.need("=")
+        if self.failed { return }
+        if self.token != Token.Text || !self.text.equals("proto3") { return self.fail(String("only proto3 is read")) }
+        self.next()
+        self.need(";")
+    }
+
+    fn statement(self, imports: *Vec<String>) {
+        if self.take(";") { return }
+        if self.take("import") {
+            if self.is("public") || self.is("weak") || self.is("option") { self.next() }
+            if self.token != Token.Text { return self.unexpected("the path of a file") }
+            if self.textOf(self.text.asStr()).isNone() { return self.fail(format("there is no file {}", self.text.asStr())) }
+            imports.push(self.text.clone())
+            self.next()
+            return self.need(";")
+        }
+        if self.take("package") {
+            // Names read before it are not in the package yet.
+            if self.package.length() > 0 { return self.fail(String("the file has a package already")) }
+            self.package = self.path()
+            return self.need(";")
+        }
+        if self.take("option") { return self.passOption() }
+        local scope = self.package.clone()
+        if self.take("message") { return self.message(&scope, "", 1) }
+        if self.take("enum") { return self.enumeration(&scope, "") }
+        if self.is("service") || self.is("extend") { return self.pass() }
+        self.unexpected("a message or an enum")
+    }
+
+    /// Adds the name `outer_name` and starts its definition.
+    fn define(self, scope: *String, outer: str, name: *String, isEnum: bool) -> Ulak {
+        local flat = outer.len > 0 ? format("{}_{}", outer, name.asStr()) : name.clone()
+        local u = Ulak(flat.asStr())
+        u.package.append(&self.package)
+        local full = u.fullName()
+        for s in self.symbols {
+            if s.full.equals(&full) { self.fail(format("two types are called {}", full.asStr())) }
+        }
+        self.symbols.push(Symbol(&dotted(scope, name.asStr()), full, isEnum))
+        return u
+    }
+
+    fn enumeration(self, scope: *String, outer: str) {
+        local name = self.name()
+        local u = self.define(scope, outer, &name, true)
+        self.need("{")
+        while !self.failed && !self.take("}") {
+            if self.take(";") { continue }
+            if self.take("option") {
+                self.passOption()
+                continue
+            }
+            if self.is("reserved") {
+                self.pass()
+                continue
+            }
+            local member = self.name()
+            self.need("=")
+            local minus = self.take("-")
+            local n = self.whole(minus ? 2147483648 : 2147483647) as i64
+            if u.members.length() == 0 && n != 0 { self.fail(String("the first member of an enum must be 0")) }
+            self.options(nil)
+            self.need(";")
+            u.addMember((minus ? 0 - n : n) as i32, member.asStr())
+        }
+        if u.members.length() == 0 { self.fail(String("the enum has no members")) }
+        self.pending.push(Pending(scope, &self.path, u, false))
+    }
+
+    fn message(self, scope: *String, outer: str, depth: u32) {
+        if depth > MAX_NESTING { return self.fail(String("there are too many messages inside each other")) }
+        local name = self.name()
+        local u = self.define(scope, outer, &name, false)
+        local inner = dotted(scope, name.asStr())
+        self.need("{")
+        while !self.failed && !self.take("}") {
+            if self.take(";") { continue }
+            if self.take("message") {
+                self.message(&inner, u.name.asStr(), depth + 1)
+            } else if self.take("enum") {
+                self.enumeration(&inner, u.name.asStr())
+            } else if self.take("option") {
+                self.passOption()
+            } else if self.is("extend") {
+                self.pass()
+            } else if self.take("reserved") {
+                self.reserved(&u)
+            } else if self.is("extensions") || self.is("group") || self.is("required") {
+                self.fail(format("proto3 has no `{}`", self.text.asStr()))
+            } else if self.take("oneof") {
+                self.oneof(&u)
+            } else {
+                self.field(&u, &inner, "")
+            }
+        }
+        self.pending.push(Pending(&inner, &self.path, u, false))
+    }
+
+    fn oneof(self, u: *Ulak) {
+        local group = self.name()
+        self.need("{")
+        while !self.failed && !self.take("}") {
+            if self.take(";") { continue }
+            if self.take("option") {
+                self.passOption()
+                continue
+            }
+            self.field(u, nil, group.asStr())
+        }
+    }
+
+    /// `3, 8 to 10, 20 to max` or `"old", "older"`: names are only for people.
+    fn reserved(self, u: *Ulak) {
+        while !self.failed {
+            if self.token == Token.Text || self.token == Token.Name {
+                self.next()
+            } else {
+                local low = self.whole(MAX_FIELD) as u32
+                local high = low
+                if self.take("to") { high = self.take("max") ? MAX_FIELD as u32 : self.whole(MAX_FIELD) as u32 }
+                if high < low { self.fail(String("the range ends before it starts")) }
+                u.addReserved(low, high)
+            }
+            if !self.take(",") { break }
+        }
+        self.need(";")
+    }
+
+    fn field(self, u: *Ulak, inner: *String, group: str) {
+        local repeated = group.len == 0 && self.take("repeated")
+        local optional = group.len == 0 && !repeated && self.take("optional")
+        local place = self.start
+        local written = self.path()
+        if written.equals("group") { return self.fail(String("proto3 has no `group`")) }
+        local isMap = written.equals("map") && self.is("<")
+        local t = Type(Kind.Named)
+        local entry = Ulak("")
+        if isMap {
+            if repeated || optional || group.len > 0 { return self.fail(String("a map is neither repeated, optional nor in a oneof")) }
+            self.next()
+            local key = scalar(&self.path())
+            if key.kind == Kind.Named || key.kind == Kind.F32 || key.kind == Kind.F64 || key.has(BYTES) {
+                self.fail(String("the key of a map is a whole number, a bool or a string"))
+            }
+            self.need(",")
+            entry.addField(1, "key", key)
+            entry.addField(2, "value", scalar(&self.path()))
+            self.need(">")
+        } else {
+            t = scalar(&written)
+        }
+        local name = self.name()
+        self.need("=")
+        local number = self.whole(MAX_FIELD) as u32
+        self.options(&t)
+        self.need(";")
+        if self.failed { return }
+        t.list = repeated || isMap
+        t.optional = optional
+        t.group = String(group)
+        if isMap {
+            // The name the compiler of Google gives it.
+            local entryName = pascal(name.asStr())
+            entryName.append("Entry")
+            local made = self.define(inner, u.name.asStr(), &entryName, false)
+            entry.name = made.name.clone()
+            entry.package = made.package.clone()
+            t.name = format(".{}", dotted(inner, entryName.asStr()).asStr())
+            t.map = true
+            self.pending.push(Pending(&dotted(inner, entryName.asStr()), &self.path, entry, true))
+        }
+        for f in u.fields {
+            if f.number == number || f.name.equals(&name) {
+                self.start = place
+                return self.fail(format("two fields have the {} {}", f.number == number ? "number" : "name", f.number == number ? format("{}", number).asStr() : name.asStr()))
+            }
+        }
+        u.addField(number, name.asStr(), t)
+    }
+
+    /// `[packed = false, deprecated = true, (my.option) = { ... }]`; nothing when there is no `[`.
+    fn options(self, t: *Type) {
+        if !self.take("[") { return }
+        while !self.failed {
+            local name = self.text.clone()
+            self.next()
+            if self.is("=") {
+                self.next()
+                if t != nil && name.equals("packed") && self.is("false") { t.flags = t.flags | EXPANDED }
+                if t != nil && name.equals("deprecated") && self.is("true") { t.deprecated = true }
+            }
+            // To the `,` or `]` behind the value, over lists and messages in it.
+            local depth = 0
+            while !self.failed && (depth > 0 || (!self.is(",") && !self.is("]"))) {
+                if self.token == Token.End { self.unexpected("`]`") }
+                if self.is("{") || self.is("[") || self.is("(") { depth++ }
+                if self.is("}") || self.is("]") || self.is(")") { depth-- }
+                self.next()
+            }
+            if self.take("]") { return }
+            self.need(",")
+        }
+    }
+
+    /// The definition behind `name` in `scope`: the innermost one wins.
+    fn lookup(self, scope: *String, name: *String) -> *Symbol {
+        if name.at(0) == b'.' { return self.symbol(&name.slice(1, name.length() - 1)) }
+        local around = scope.clone()
+        while true {
+            local s = self.symbol(&dotted(&around, name.asStr()))
+            if s != nil || around.length() == 0 { return s }
+            local dot = around.findLast(".")
+            around = dot < 0 ? String() : around.slice(0, dot as usize)
+        }
+        return nil
+    }
+
+    fn symbol(self, name: *String) -> *Symbol {
+        for s in self.symbols {
+            if s.name.equals(name) { return s }
+        }
+        return nil
+    }
+
+    /// Every type gets its name in the catalog. A message by itself may be missing, as in every implementation.
+    fn resolve(self) -> Result<Catalog, Problem> {
+        local catalog = Catalog()
+        for p in self.pending {
+            for f in p.model.fields {
+                if f.ty.kind != Kind.Named { continue }
+                local s = self.lookup(&p.scope, &f.ty.name)
+                if s == nil {
+                    local problem = Problem(ProblemKind.BadDefinition, format("there is no type {}", f.ty.name.asStr()).asStr())
+                    problem.path = format("{}: {}.{}", p.path.asStr(), p.model.fullName().asStr(), f.name.asStr())
+                    return Result.Err(problem)
+                }
+                f.ty.name = s.full.clone()
+                if f.ty.isPlain() && !p.entry && !s.isEnum { f.ty.optional = true }
+            }
+            catalog.add(copy(&p.model))
+        }
+        local problem = catalog.check()
+        switch problem {
+            case Option.Some(p) { return Result.Err(p.clone()) }
+            case Option.None { return Result.Ok(catalog) }
+        }
+    }
+}
+
+fn copy(u: *Ulak) -> Ulak {
+    local out = Ulak(u.name.asStr())
+    out.package = u.package.clone()
+    for f in u.fields { out.addField(f.number, f.name.asStr(), f.ty.clone()) }
+    for m in u.members { out.addMember(m.number, m.name.asStr()) }
+    for r in u.reserved { out.addReserved(r.low, r.high) }
+    return out
+}
+
+fn isLetter(c: u8) -> bool { return (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || c == b'_' }
+fn isDigit(c: u8) -> bool { return c >= b'0' && c <= b'9' }
+
+fn dotted(scope: *String, name: str) -> String { return scope.length() == 0 ? String(name) : format("{}.{}", scope.asStr(), name) }
+
+/// The type a word of Protobuf stands for, else a name that is still to be looked up.
+fn scalar(name: *String) -> Type {
+    local s = name.asStr()
+    if s == "int32" { return Type(Kind.I32) }
+    if s == "int64" { return Type(Kind.I64) }
+    if s == "uint32" { return Type(Kind.U32) }
+    if s == "uint64" { return Type(Kind.U64) }
+    if s == "sint32" { return flagged(Kind.I32, ZIGZAG) }
+    if s == "sint64" { return flagged(Kind.I64, ZIGZAG) }
+    if s == "fixed32" { return flagged(Kind.U32, FIXED) }
+    if s == "fixed64" { return flagged(Kind.U64, FIXED) }
+    if s == "sfixed32" { return flagged(Kind.I32, FIXED) }
+    if s == "sfixed64" { return flagged(Kind.I64, FIXED) }
+    if s == "float" { return Type(Kind.F32) }
+    if s == "double" { return Type(Kind.F64) }
+    if s == "bool" { return Type(Kind.Bool) }
+    if s == "string" { return Type(Kind.Text) }
+    if s == "bytes" { return flagged(Kind.Text, BYTES) }
+    return namedType(s)
+}
+
+fn flagged(kind: Kind, flags: u32) -> Type {
+    local t = Type(kind)
+    t.flags = flags
+    return t
+}
+
+/// The definitions of `.proto` files that import each other by path, and of the built-in files they import. A problem says where:
+/// `app/user.proto:12:5: expected a name, not "="`.
+export fn parseProtoFiles(files: *Vec<ProtoFile>) -> Result<Catalog, Problem> {
+    local p = Parser(files)
+    for f in *files { p.file(f.path.asStr()) }
+    if p.failed { return Result.Err(p.problem.clone()) }
+    return p.resolve()
+}
+
+/// The same for the text of one file that imports nothing but built-in ones.
+export fn parseProto(text: str) -> Result<Catalog, Problem> {
+    local files = Vec<ProtoFile>()
+    files.push(ProtoFile("input.proto", text))
+    return parseProtoFiles(&files)
+}
+
+#if test
+from "std/testing" import assert
+from "testing" import same
+
+fn refused(text: str, want: str) { same(parseProto(text).unwrapErr().text().asStr(), want) }
+
+@test fn mistakes() {
+    refused("message A { }", "input.proto:1:1: the first statement must be `syntax = \"proto3\";`")
+    refused("syntax = \"proto2\";", "input.proto:1:10: only proto3 is read")
+    refused("syntax = \"proto3\";\nmessage A {\n  int32 = 1;\n}", "input.proto:3:9: expected a name, not `=`")
+    refused("syntax = \"proto3\"; message A { int32 a = 1; int32 b = 1; }", "input.proto:1:45: two fields have the number 1")
+    refused("syntax = \"proto3\"; message A { B b = 1; }", "input.proto: A.b: there is no type B")
+    refused("syntax = \"proto3\"; message A { ", "input.proto:1:32: expected a name, but the file ends")
+    refused("syntax = \"proto3\"; import \"b.proto\";", "input.proto:1:27: there is no file b.proto")
+    refused("syntax = \"proto3\"; enum E { A = 1; }", "input.proto:1:34: the first member of an enum must be 0")
+    refused("syntax = \"proto3\"; message A { int32 a = 99999999999; }", "input.proto:1:42: the number is larger than 536870911")
+    refused("syntax = \"proto3\"; message A { required int32 a = 1; }", "input.proto:1:32: proto3 has no `required`")
+}
+
+/// The text cut off anywhere is refused or read, and never crashes.
+@test fn cutOff() {
+    local whole = String("syntax = 'proto3'; package a.b; /* c */ message A { reserved 2 to 4, 9; map<string, A> m = 1 [x = { y: [1] }]; oneof o { bytes b = 5; } enum E { Z = 0; } } // d")
+    for i in 0..whole.length() { parseProto(whole.slice(0, i).asStr()).isOk() }
+    assert!(parseProto(whole.asStr()).isOk())
+}
+#endif

@@ -1,0 +1,7 @@
+[package]
+name = "github.com/hasirciogluhq/xl-proto"
+description = "Protobuf for the messages of xl-ulak: the wire format, and .proto files both ways"
+root = "src"
+
+[dependencies]
+"github.com/hasirciogluhq/xl-ulak" = "v0.1.0"

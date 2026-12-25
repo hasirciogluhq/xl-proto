@@ -1,0 +1,282 @@
+// The Protobuf wire format, read. The input is not trusted: every length is compared with what is left before it is used, and
+// `Limits` bounds the depth, the size and the number of elements.
+//
+// It takes what the official parsers take: fields in any order, a field more than once (the last one wins, messages are
+// joined), lists packed or not, and a value of another wire type than the field, which is skipped like an unknown field.
+from "std" import String, format
+from "std/encoding/utf8" import utf8Valid
+from "std/str" import fromParts
+from "github.com/hasirciogluhq/xl-ulak" import ulakGet, ulakFresh, unzigzag, fitsInt, fitsUint, Shape, ZIGZAG, FIXED, Unknown, Problem, ProblemKind, Limits
+from "writer" import FORMAT_PROTO, WIRE_VARINT, WIRE_FIXED8, WIRE_BLOCK, WIRE_GROUP, WIRE_GROUP_END, WIRE_FIXED4
+
+export struct ReadFrame {
+    end: usize
+    outerEnd: usize
+    number: u32
+    wire: u32
+    /// The one element of a list that is not packed is still to come.
+    single: bool
+}
+
+fn wireOf(shape: Shape) -> u32 {
+    if shape == Shape.Varint { return WIRE_VARINT as u32 }
+    if shape == Shape.Fixed4 { return WIRE_FIXED4 as u32 }
+    return shape == Shape.Fixed8 ? WIRE_FIXED8 as u32 : WIRE_BLOCK as u32
+}
+
+export class ProtoReader {
+    data: *u8
+    at: usize
+    end: usize
+    number: u32
+    wire: u32
+    /// The place of the current key.
+    start: usize
+    depth: u32
+    items: usize
+    limits: Limits
+    failed: bool
+    problem: Problem
+
+    /// Reads `input`, which must live as long as the reader.
+    fn init(self, input: *String, limits: *Limits) {
+        self.data = input.ptr
+        self.at = 0
+        self.end = input.length()
+        self.number = 0
+        self.wire = 0
+        self.start = 0
+        self.depth = 0
+        self.items = 0
+        self.limits = *limits
+        self.failed = false
+        self.problem = Problem(ProblemKind.Malformed, "")
+        if self.end > limits.size { self.fail(ProblemKind.LimitExceeded, "the input is longer than the limit") }
+    }
+
+    fn field<T>(self, p: *T, o: u32) -> bool { return ulakGet(self, p, o) }
+
+    fn fresh<T>(self, p: *T) -> T { return ulakFresh(p) }
+
+    fn fail(self, kind: ProblemKind, message: str) {
+        if self.failed { return }
+        self.failed = true
+        self.problem = Problem(kind, message)
+        self.problem.offset = self.at
+    }
+
+    fn trace(self, name: str) {
+        if name.len > 0 { self.problem.within(name) }
+    }
+
+    fn varint(self) -> u64 {
+        local v: u64 = 0
+        local shift: u64 = 0
+        while !self.failed {
+            if self.at >= self.end {
+                self.fail(ProblemKind.Truncated, "the input ends inside a number")
+                break
+            }
+            local b = self.data[self.at]
+            // The tenth byte is the last one; its bits above 64 are dropped, as the libraries of Google do it.
+            if shift == 63 && b >= 0x80 {
+                self.fail(ProblemKind.Malformed, "a number has more than 10 bytes")
+                break
+            }
+            self.at++
+            v = v | (b & 0x7f) as u64 << shift
+            if b < 0x80 { return v }
+            shift += 7
+        }
+        return 0
+    }
+
+    fn length(self) -> usize {
+        local n = self.varint()
+        if n > (self.end - self.at) as u64 {
+            self.fail(ProblemKind.Truncated, "a value is longer than what is left of the message")
+            return 0
+        }
+        return n as usize
+    }
+
+    fn fixed(self, size: usize) -> u64 {
+        if self.failed { return 0 }
+        if self.end - self.at < size {
+            self.fail(ProblemKind.Truncated, "the input ends inside a number")
+            return 0
+        }
+        local v: u64 = 0
+        for i in 0..size { v = v | self.data[self.at + i] as u64 << (8 * i as u64) }
+        self.at += size
+        return v
+    }
+
+    fn key(self) -> bool {
+        self.start = self.at
+        local key = self.varint()
+        if self.failed { return false }
+        if key >> 3 == 0 || key >> 32 != 0 || key & 7 > 5 {
+            self.fail(ProblemKind.Malformed, "a key is not valid")
+            return false
+        }
+        self.number = (key >> 3) as u32
+        self.wire = key as u32 & 7
+        return true
+    }
+
+    fn next(self) -> bool {
+        if self.failed || self.at >= self.end || !self.key() { return false }
+        if self.wire == WIRE_GROUP_END { self.fail(ProblemKind.Malformed, "a group ends that did not start") }
+        return !self.failed
+    }
+
+    /// False when the value was of another wire type and is behind us now.
+    fn accept(self, shape: Shape) -> bool {
+        if self.failed { return false }
+        if self.wire == wireOf(shape) { return true }
+        self.skip()
+        return false
+    }
+
+    /// A 32-bit field takes the low 32 bits of a longer number, as every Protobuf parser does. The types with 8 and 16 bits are
+    /// ours: a number that does not fit them is an error.
+    fn int(self, bits: u32, o: u32) -> i64 {
+        local v: i64 = 0
+        if (o & FIXED) != 0 {
+            v = bits == 64 ? self.fixed(8) as i64 : self.fixed(4) as u32 as i32 as i64
+        } else {
+            local raw = self.varint()
+            if bits < 64 { raw = raw & 0xffffffff }
+            v = (o & ZIGZAG) != 0 ? unzigzag(raw) : bits < 64 ? raw as u32 as i32 as i64 : raw as i64
+        }
+        if fitsInt(v, bits) { return v }
+        self.fail(ProblemKind.OutOfRange, "the number does not fit the type of the field")
+        return 0
+    }
+
+    fn uint(self, bits: u32, o: u32) -> u64 {
+        local v: u64 = 0
+        if (o & FIXED) != 0 {
+            v = self.fixed(bits == 64 ? 8 : 4)
+        } else {
+            v = self.varint()
+            if bits < 64 { v = v & 0xffffffff }
+        }
+        if fitsUint(v, bits) { return v }
+        self.fail(ProblemKind.OutOfRange, "the number does not fit the type of the field")
+        return 0
+    }
+
+    fn enumNumber(self) -> i32 { return self.varint() as u32 as i32 }
+
+    fn flag(self) -> bool { return self.varint() != 0 }
+
+    fn fixed4(self) -> u32 { return self.fixed(4) as u32 }
+
+    fn fixed8(self) -> u64 { return self.fixed(8) }
+
+    fn block(self, s: *String, text: bool) {
+        s.clear()
+        local n = self.length()
+        if self.failed || n == 0 { return }
+        if text && !utf8Valid(&self.data[self.at], n) {
+            self.fail(ProblemKind.BadText, "the text is not valid UTF-8")
+            return
+        }
+        s.append(fromParts(&self.data[self.at], n))
+        self.at += n
+    }
+
+    /// One level more, of messages or of groups.
+    fn deeper(self) {
+        self.depth++
+        if self.depth > self.limits.depth { self.fail(ProblemKind.LimitExceeded, "there are too many messages inside each other") }
+    }
+
+    fn open(self) -> ReadFrame {
+        local f = ReadFrame { end: self.end, outerEnd: self.end, number: self.number, wire: self.wire, single: false }
+        self.deeper()
+        local n = self.length()
+        self.end = self.at + n
+        return f
+    }
+
+    fn close(self, f: *ReadFrame) {
+        self.end = f.end
+        self.number = f.number
+        self.depth--
+    }
+
+    /// The elements behind the current key: all of a packed list, or one.
+    fn list(self, shape: Shape) -> ReadFrame {
+        local f = ReadFrame { end: self.at, outerEnd: self.end, number: self.number, wire: wireOf(shape), single: false }
+        if self.failed { return f }
+        if self.wire == f.wire {
+            f.single = true
+        } else if self.wire == WIRE_BLOCK {
+            local n = self.length()
+            f.end = self.at + n
+            self.end = f.end
+        } else {
+            self.skip()
+            f.end = self.at
+        }
+        return f
+    }
+
+    fn item(self, f: *ReadFrame) -> bool {
+        if self.failed || (!f.single && self.at >= f.end) {
+            self.end = f.outerEnd
+            return false
+        }
+        // Behind a single element `at` is past `end`, which was taken before it.
+        f.single = false
+        self.items++
+        if self.items > self.limits.items {
+            self.fail(ProblemKind.LimitExceeded, "there are too many elements")
+            return false
+        }
+        self.wire = f.wire
+        return true
+    }
+
+    fn skip(self) {
+        if self.wire == WIRE_VARINT { self.varint() }
+        if self.wire == WIRE_FIXED4 { self.fixed(4) }
+        if self.wire == WIRE_FIXED8 { self.fixed(8) }
+        if self.wire == WIRE_BLOCK {
+            local n = self.length()
+            self.at += n
+        }
+        if self.wire == WIRE_GROUP { self.skipGroup() }
+    }
+
+    /// A group, which old programs still send: fields up to the end key with the same number.
+    fn skipGroup(self) {
+        local (number, start) = (self.number, self.start)
+        self.deeper()
+        while !self.failed {
+            if self.at >= self.end {
+                self.fail(ProblemKind.Truncated, "the input ends inside a group")
+                break
+            }
+            if !self.key() { break }
+            if self.wire == WIRE_GROUP_END {
+                if self.number != number { self.fail(ProblemKind.Malformed, "a group ends that did not start") }
+                break
+            }
+            self.skip()
+        }
+        self.depth--
+        self.number = number
+        self.start = start
+    }
+
+    fn keep(self, u: *Unknown) {
+        self.skip()
+        if !self.failed { u.add(FORMAT_PROTO, self.number, String(fromParts(&self.data[self.start], self.at - self.start))) }
+    }
+
+    fn refuse(self) { self.fail(ProblemKind.UnknownField, format("there is no field {}", self.number as u64).asStr()) }
+}
