@@ -1,0 +1,34 @@
+// The examples of README.md.
+from "std" import String, Vec, Result, println
+from "github.com/hasirciogluhq/xl-ulak" import ulak, create, modelOf, Record
+from "github.com/hasirciogluhq/xl-proto" import protoEncode, protoDecode, protoFiles, parseProto, protoEncodeRecord
+
+@ulak(package = "app.v1")
+class User {
+    @field(1) id: u64
+    @field(2, max = 64) name: String
+    @field(3, value = 18) age: i32
+    @field(4) tags: Vec<String>
+}
+
+@entry fn main() -> i32 {
+    local user = create<User>()
+    user.id = 7
+    user.name = String("Ada")
+
+    local bytes = protoEncode(&user)
+    switch protoDecode<User>(&bytes) {
+        case Result.Ok(u) { println("{} is {} years old", u.name.asStr(), u.age) }
+        case Result.Err(p) { println("refused: {}", p.text().asStr()) }
+    }
+
+    local catalog = modelOf<User>()
+    for file in protoFiles(&catalog) { println("// {}\n{}", file.path.asStr(), file.text.asStr()) }
+
+    // The other way: a definition that is only read at run time.
+    local read = parseProto("syntax = \"proto3\"; message Point { int32 x = 1; int32 y = 2; }").unwrap()
+    local point = Record(&read, "Point")
+    point.set("x", 3)
+    println("{} bytes", protoEncodeRecord(&point).length())
+    return 0
+}

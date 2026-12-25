@@ -1,0 +1,14 @@
+Ada is 18 years old
+// app/v1.proto
+syntax = "proto3";
+
+package app.v1;
+
+message User {
+  uint64 id = 1;
+  string name = 2;  // max 64
+  optional int32 age = 3;  // 18 when missing
+  repeated string tags = 4;
+}
+
+2 bytes

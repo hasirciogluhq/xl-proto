@@ -1,0 +1,27 @@
+// `.proto` files as an Xlang module, on standard output. Each file is named the way the others import it.
+//
+//   xl run examples/convert.xl app/user.proto app/order.proto > messages.xl
+from "std" import String, Vec, Result, format, print, eprint
+from "std/io" import fsExists, fsReadAllString
+from "std/str" import fromC
+from "github.com/hasirciogluhq/xl-proto" import ProtoFile, parseProtoFiles, xlangSource
+
+@entry fn main(argc: i32, argv: **u8) -> i32 {
+    local files = Vec<ProtoFile>()
+    for i in 1..argc {
+        local path = String(fromC(argv[i]))
+        if !fsExists(path.cstr()) {
+            eprint(format("there is no file {}\n", path.asStr()).asStr())
+            return 1
+        }
+        files.push(ProtoFile(path.asStr(), fsReadAllString(path.cstr()).asStr()))
+    }
+    switch parseProtoFiles(&files) {
+        case Result.Ok(catalog) { print(xlangSource(&catalog).asStr()) }
+        case Result.Err(p) {
+            eprint(format("{}\n", p.text().asStr()).asStr())
+            return 1
+        }
+    }
+    return 0
+}

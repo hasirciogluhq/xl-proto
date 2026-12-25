@@ -1,0 +1,36 @@
+// What the tests in the modules share. No program that uses the package reaches it.
+from "std" import String, format
+
+const DIGITS = "0123456789abcdef"
+
+/// Bytes as hexadecimal text, to write them down in a test.
+export fn hex(s: *String) -> String {
+    local out = String()
+    for i in 0..s.length() {
+        out.push(DIGITS[(s.at(i) >> 4) as usize])
+        out.push(DIGITS[(s.at(i) & 15) as usize])
+    }
+    return out
+}
+
+/// Spaces are left out.
+export fn unhex(s: str) -> String {
+    local out = String()
+    local high = -1
+    for c in s {
+        if c == b' ' { continue }
+        local d = (c >= b'a' ? c - b'a' + 10 : c - b'0') as i32
+        if high < 0 {
+            high = d
+            continue
+        }
+        out.push((high * 16 + d) as u8)
+        high = -1
+    }
+    return out
+}
+
+/// `assert!` for texts, which says both when they differ.
+export fn same(got: str, want: str) {
+    if got != want { panic(format("got  {}\nwant {}", got, want).cstr()) }
+}

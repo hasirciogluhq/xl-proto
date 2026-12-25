@@ -1,0 +1,334 @@
+// Definitions as Xlang source with `@ulak`, for a program that starts from `.proto` files.
+//
+// Names follow the style of Xlang: `user_name` becomes `userName` and `STATE_OPEN` of `State` becomes `Open`. The names the other
+// side knows stand in the options of the attributes.
+from "std" import String, Vec, Option, format
+from "github.com/hasirciogluhq/xl-ulak" import Catalog, Ulak, Field, Type, Kind, UnknownRule, ZIGZAG, FIXED, BYTES, EXPANDED
+from "names" import camel, pascal, upperSnake, unique, among
+
+/// The words of the language, and the methods every class may have.
+const KEYWORDS = "fn local return if else while continue break do switch case default defer try catch unsafe import from as export declare register global const delete struct class interface impl enum type define new virtual override self for except true false i8 i16 i32 i64 isize u8 u16 u32 u64 usize f32 f64 bool void never str init drop"
+
+/// What a file with messages imports, or the language has: no type may be called so.
+const TAKEN = "String Vec Option Box Unknown Result Ulak"
+
+/// The catalog and the name of each of its types in the source.
+class Writer {
+    catalog: *Catalog
+    names: Vec<String>
+    body: String
+
+    fn init(self, catalog: *Catalog) {
+        self.catalog = catalog
+        self.names = Vec<String>()
+        self.body = String()
+    }
+
+    /// `Outer_Inner` is `OuterInner`. A name that two packages have gets the package in front the second time.
+    fn nameTypes(self) {
+        local taken = String(TAKEN).split(" ")
+        for i in 0..self.catalog.length() {
+            local u = self.catalog.at(i)
+            local name = typeName(u.name.asStr())
+            for t in taken {
+                if t.equals(&name) && u.package.length() > 0 {
+                    name = pascal(u.package.replaceAll(".", "_").asStr())
+                    name.append(typeName(u.name.asStr()))
+                    break
+                }
+            }
+            self.names.push(unique(&taken, &name))
+        }
+    }
+
+    fn indexOf(self, u: *Ulak) -> usize {
+        for i in 0..self.catalog.length() {
+            if self.catalog.at(i) == u { return i }
+        }
+        return 0
+    }
+
+    fn line(self, s: String) {
+        self.body.append(&s)
+        self.body.push(b'\n')
+    }
+
+    /// `@ulak(name = "...", package = "...")` with what is needed of it.
+    fn attribute(self, u: *Ulak, name: *String, more: *Vec<String>) {
+        local args = Vec<String>()
+        if !u.name.equals(name) { args.push(format("name = {}", quoted(&u.name).asStr())) }
+        if u.package.length() > 0 { args.push(format("package = {}", quoted(&u.package).asStr())) }
+        for m in *more { args.push(m.clone()) }
+        self.body.push(b'\n')
+        self.line(args.length() == 0 ? String("@ulak") : format("@ulak({})", joined(&args).asStr()))
+    }
+
+    fn enumeration(self, u: *Ulak, name: *String) {
+        self.attribute(u, name, &Vec<String>())
+        self.line(format("enum {}: i32 {{", name.asStr()))
+        local prefix = upperSnake(u.name.asStr())
+        prefix.push(b'_')
+        local taken = Vec<String>()
+        for m, i in u.members {
+            local same: *String = nil
+            for j in 0..i {
+                if same == nil && u.members.get(j).number == m.number { same = taken.get(j) }
+            }
+            local short = memberName(&m.name, &prefix)
+            local member = unique(&taken, &short)
+            // Two names for one number: the first one is enough.
+            if same != nil { self.line(format("    // {} is {}", member.asStr(), same.asStr())) } else { self.line(format("    {} = {}", member.asStr(), m.number)) }
+        }
+        self.line(String("}"))
+    }
+
+    /// The type of one element of `t`.
+    fn element(self, u: *Ulak, t: *Type) -> String {
+        local k = t.kind
+        if k == Kind.Named {
+            local target = self.catalog.resolve(u, &t.name)
+            if target == nil { return t.name.clone() }
+            local name = self.names.get(self.indexOf(target)).clone()
+            // A message that holds itself, over any number of others, needs a place of its own on the heap.
+            if !t.list && self.holds(target, u) { return format("Box<{}>", name.asStr()) }
+            return name
+        }
+        if k == Kind.Text { return String("String") }
+        if k == Kind.Bool { return String("bool") }
+        if k == Kind.F32 { return String("f32") }
+        if k == Kind.F64 { return String("f64") }
+        local n = k as u32 - 1
+        return format("{}{}", n < 4 ? "i" : "u", 8 as u32 << (n % 4))
+    }
+
+    /// True when a value of `outer` has a value of `inner` in it, or is one. A list keeps its elements elsewhere.
+    fn holds(self, outer: *Ulak, inner: *Ulak) -> bool {
+        local seen = Vec<*Ulak>()
+        seen.push(outer)
+        for local i: usize = 0; i < seen.length(); i++ {
+            local u = *seen.get(i)
+            if u == inner { return true }
+            for f in u.fields {
+                if f.ty.kind != Kind.Named || f.ty.list { continue }
+                local target = self.catalog.resolve(u, &f.ty.name)
+                local known = target == nil
+                for s in seen { known = known || *s == target }
+                if !known { seen.push(target) }
+            }
+        }
+        return false
+    }
+
+    fn message(self, u: *Ulak, name: *String, types: *Vec<String>) {
+        // The oneofs first: each is an enum of its own.
+        local groups = Vec<String>()
+        local groupTypes = Vec<String>()
+        for f in u.fields {
+            local group = f.ty.group.asStr()
+            local known = group.len == 0
+            for g in groups { known = known || g.equals(group) }
+            if known { continue }
+            groups.push(String(group))
+            local wanted = format("{}{}", name.asStr(), pascal(group).asStr())
+            local ty = unique(types, &wanted)
+            // An attribute sees `Box<User>` in a payload as `Box` (xlc rc.19), but the name of an alias whole.
+            local payloads = Vec<String>()
+            for m in u.fields {
+                if !m.ty.group.equals(group) { continue }
+                local payload = self.element(u, &m.ty)
+                if payload.startsWith("Box<") {
+                    local wantedAlias = format("{}{}", ty.asStr(), pascal(m.name.asStr()).asStr())
+                    local alias = unique(types, &wantedAlias)
+                    self.line(format("\ntype {} = {}", alias.asStr(), payload.asStr()))
+                    payload = alias
+                }
+                payloads.push(payload)
+            }
+            local options = Vec<String>()
+            local (raw, fixed, zigzag) = (Vec<String>(), Vec<String>(), Vec<String>())
+            local caseNames = Vec<String>()
+            caseNames.push(String("None"))
+            for m in u.fields {
+                if !m.ty.group.equals(group) { continue }
+                local caseName = unique(&caseNames, &typeName(m.name.asStr()))
+                if m.ty.has(BYTES) { raw.push(caseName.clone()) }
+                if m.ty.has(FIXED) { fixed.push(caseName.clone()) }
+                if m.ty.has(ZIGZAG) { zigzag.push(caseName) }
+            }
+            if raw.length() > 0 { options.push(format("bytes = \"{}\"", joined(&raw).asStr())) }
+            if fixed.length() > 0 { options.push(format("fixed = \"{}\"", joined(&fixed).asStr())) }
+            if zigzag.length() > 0 { options.push(format("zigzag = \"{}\"", joined(&zigzag).asStr())) }
+            self.line(options.length() == 0 ? String("\n@ulak") : format("\n@ulak({})", joined(&options).asStr()))
+            self.line(format("enum {} {{", ty.asStr()))
+            self.line(String("    None"))
+            local at: usize = 0
+            for m in u.fields {
+                if !m.ty.group.equals(group) { continue }
+                self.line(format("    {}({})", caseNames.get(at + 1).asStr(), payloads.get(at).asStr()))
+                at++
+            }
+            self.line(String("}"))
+            groupTypes.push(ty)
+        }
+
+        local more = Vec<String>()
+        if u.reserved.length() > 0 {
+            local spans = Vec<String>()
+            for r in u.reserved { spans.push(r.low == r.high ? format("{}", r.low) : format("{}-{}", r.low, r.high)) }
+            more.push(format("reserved = \"{}\"", joined(&spans).asStr()))
+        }
+        if u.unknown == UnknownRule.Error { more.push(String("unknown = error")) }
+        self.attribute(u, name, &more)
+        self.line(format("class {} {{", name.asStr()))
+        local taken = Vec<String>()
+        local done = Vec<String>()
+        for f in u.fields {
+            local group = f.ty.group.asStr()
+            if group.len == 0 {
+                self.field(u, f, &unique(&taken, &fieldName(f.name.asStr())))
+                continue
+            }
+            local known = false
+            for g in done { known = known || g.equals(group) }
+            if known { continue }
+            done.push(String(group))
+            local numbers = Vec<String>()
+            for m in u.fields {
+                if m.ty.group.equals(group) { numbers.push(format("{}", m.number)) }
+            }
+            for g, i in groups {
+                if g.equals(group) {
+                    self.line(format("    @oneof({}) {}: {}", joined(&numbers).asStr(), unique(&taken, &fieldName(group)).asStr(), groupTypes.get(i).asStr()))
+                }
+            }
+        }
+        if u.unknown == UnknownRule.Keep { self.line(format("    @unknown {}: Unknown", unique(&taken, &String("unknown")).asStr())) }
+        self.line(String("}"))
+    }
+
+    fn field(self, u: *Ulak, f: *Field, name: *String) {
+        local t = &f.ty
+        local args = Vec<String>()
+        args.push(format("{}", f.number))
+        if !f.name.equals(name) { args.push(format("name = {}", quoted(&f.name).asStr())) }
+        // As text, which also takes a fraction.
+        if t.low.length() > 0 { args.push(format("min = {}", quoted(&t.low).asStr())) }
+        if t.high.length() > 0 { args.push(format("max = {}", quoted(&t.high).asStr())) }
+        if t.regex.length() > 0 { args.push(format("pattern = {}", quoted(&t.regex).asStr())) }
+        if t.hasDefault { args.push(format("value = {}", quoted(&self.fallback(u, t)).asStr())) }
+        if t.has(BYTES) { args.push(String("bytes")) }
+        if t.has(FIXED) { args.push(String("fixed")) }
+        if t.has(ZIGZAG) { args.push(String("zigzag")) }
+        if t.has(EXPANDED) { args.push(String("expanded")) }
+        if t.map { args.push(String("map")) }
+        if t.deprecated { args.push(String("deprecated")) }
+        local ty = self.element(u, t)
+        if t.list { ty = format("Vec<{}>", ty.asStr()) }
+        if t.optional { ty = format("Option<{}>", ty.asStr()) }
+        self.line(format("    @field({}) {}: {}", joined(&args).asStr(), name.asStr(), ty.asStr()))
+    }
+
+    /// The default of an enum is one of its members, under the name it has in the source.
+    fn fallback(self, u: *Ulak, t: *Type) -> String {
+        local target = t.kind == Kind.Named ? self.catalog.resolve(u, &t.name) : nil as *Ulak
+        if target == nil { return t.fallback.clone() }
+        local prefix = upperSnake(target.name.asStr())
+        prefix.push(b'_')
+        return memberName(&t.fallback, &prefix)
+    }
+}
+
+/// A list of arguments.
+fn joined(parts: *Vec<String>) -> String {
+    local out = String()
+    for p, i in *parts {
+        if i > 0 { out.append(", ") }
+        out.append(p)
+    }
+    return out
+}
+
+fn quoted(s: *String) -> String {
+    local out = String("\"")
+    out.append(s.replaceAll("\\", "\\\\").replaceAll("\"", "\\\"").replaceAll("\n", "\\n"))
+    out.push(b'"')
+    return out
+}
+
+/// A name with a digit in front, or none at all, gets a letter.
+fn started(s: String, letter: u8) -> String {
+    if s.length() > 0 && !(s.at(0) >= b'0' && s.at(0) <= b'9') { return s }
+    local out = String(1, letter)
+    out.append(&s)
+    return out
+}
+
+fn typeName(s: str) -> String { return started(pascal(s), b'T') }
+
+fn fieldName(s: str) -> String {
+    local out = started(camel(s), b'f')
+    if among(KEYWORDS, out.asStr()) { out.push(b'_') }
+    return out
+}
+
+/// `STATE_OPEN` and `OPEN` of `State` are both `Open`; `Open` stays.
+fn memberName(s: *String, prefix: *String) -> String {
+    local rest = s.startsWith(prefix.asStr()) ? s.slice(prefix.length(), s.length() - prefix.length()) : s.clone()
+    return started(pascal(rest.asStr()), b'N')
+}
+
+/// A module with every type of the catalog.
+export fn xlangSource(catalog: *Catalog) -> String {
+    local w = Writer(catalog)
+    w.nameTypes()
+    local types = String(TAKEN).split(" ")
+    for n in w.names { types.push(n.clone()) }
+    for i in 0..catalog.length() {
+        local u = catalog.at(i)
+        local name = w.names.get(i).clone()
+        if u.isEnum() { w.enumeration(u, &name) } else { w.message(u, &name, &types) }
+    }
+    local out = String("// Made from Protobuf definitions by xl-proto.\n")
+    local used = Vec<String>()
+    if w.body.contains(": String") || w.body.contains("<String>") || w.body.contains("(String)") { used.push(String("String")) }
+    if w.body.contains("Vec<") { used.push(String("Vec")) }
+    if w.body.contains("Option<") { used.push(String("Option")) }
+    if w.body.contains("Box<") { used.push(String("Box")) }
+    if used.length() > 0 { out.append(format("from \"std\" import {}\n", joined(&used).asStr())) }
+    out.append("from \"github.com/hasirciogluhq/xl-ulak\" import ulak")
+    out.append(w.body.contains(": Unknown\n") ? ", Unknown\n" : "\n")
+    // Other modules use the types.
+    out.append(w.body.replaceAll("\nclass ", "\nexport class ").replaceAll("\nenum ", "\nexport enum ").replaceAll("\ntype ", "\nexport type "))
+    return out
+}
+
+#if test
+from "std/testing" import assert
+from "testing" import hex, same
+from "std" import boxOf
+from "../test/shop" import Order, OrderLine, OrderPayment, State
+from "message" import protoEncode, protoDecode
+from "github.com/hasirciogluhq/xl-ulak" import create, encode, decode
+
+/// The types of test/shop.xl, which test/run.sh makes again from test/shop.proto and compares.
+@test fn madeTypes() {
+    local o = create<Order>()
+    o.id = 7
+    o.state = State.Paid
+    local line = OrderLine()
+    line.sku = String("x")
+    o.lines.push(line)
+    local refund = create<Order>()
+    refund.id = 6
+    o.payment = OrderPayment.RefundOf(boxOf(refund))
+    local bytes = protoEncode(&o)
+    same(hex(&bytes).asStr(), "0807100222030a017862020806")
+    local back = protoDecode<Order>(&bytes).unwrap()
+    assert!(protoEncode(&back).equals(&bytes))
+    // The same message goes through the format of xl-ulak.
+    assert!(protoEncode(&decode<Order>(&encode(&o)).unwrap()).equals(&bytes))
+    // `bytes` in a oneof may hold anything.
+    o.payment = OrderPayment.Token(String("\xff"))
+    assert!(protoDecode<Order>(&protoEncode(&o)).isOk())
+}
+#endif

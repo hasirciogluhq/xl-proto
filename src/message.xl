@@ -1,0 +1,164 @@
+// Encode and decode of `@ulak` messages and of records as Protobuf.
+from "std" import String, Option, Result
+from "github.com/hasirciogluhq/xl-ulak" import create, check, checkRecord, UlakMessage, Problem, Limits, defaultLimits, Catalog, Record, writeRecord, readRecord
+// rc.19 looks up the types in the signature of a generic function in the module that calls it.
+from "github.com/hasirciogluhq/xl-ulak" import Ulak, Value
+from "writer" import ProtoWriter
+from "reader" import ProtoReader
+
+/// The Protobuf bytes of `v`.
+export fn protoEncode<T: UlakMessage>(v: *T) -> String {
+    local w = ProtoWriter()
+    v.ulakWrite(&w)
+    w.finish()
+    return w.out.clone()
+}
+
+/// Reads a Protobuf message and checks its rules.
+export fn protoDecode<T: UlakMessage>(input: *String) -> Result<T, Problem> {
+    local limits = defaultLimits()
+    return protoDecodeWithin<T>(input, &limits)
+}
+
+/// The same with limits of your own.
+export fn protoDecodeWithin<T: UlakMessage>(input: *String, limits: *Limits) -> Result<T, Problem> {
+    local v = create<T>()
+    local r = ProtoReader(input, limits)
+    v.ulakRead(&r)
+    if r.failed { return Result.Err(r.problem.clone()) }
+    switch check(&v) {
+        case Option.Some(p) { return Result.Err(p) }
+        case Option.None { return Result.Ok(v) }
+    }
+}
+
+/// The Protobuf bytes of a record.
+export fn protoEncodeRecord(r: *Record) -> String {
+    local w = ProtoWriter()
+    writeRecord(&w, r.catalog, r.model, &r.value)
+    return w.out.clone()
+}
+
+/// Reads a message with the full name `name` and checks its rules.
+export fn protoDecodeRecord(catalog: *Catalog, name: str, input: *String) -> Result<Record, Problem> {
+    local limits = defaultLimits()
+    return protoDecodeRecordWithin(catalog, name, input, &limits)
+}
+
+export fn protoDecodeRecordWithin(catalog: *Catalog, name: str, input: *String, limits: *Limits) -> Result<Record, Problem> {
+    local out = Record(catalog, name)
+    local r = ProtoReader(input, limits)
+    readRecord(&r, catalog, out.model, &out.value)
+    if r.failed { return Result.Err(r.problem.clone()) }
+    switch checkRecord(&out) {
+        case Option.Some(p) { return Result.Err(p) }
+        case Option.None { return Result.Ok(out) }
+    }
+}
+
+#if test
+from "std/testing" import assert
+from "testing" import hex, unhex, same
+from "std" import Vec
+from "parse" import parseProto
+from "github.com/hasirciogluhq/xl-ulak" import ulak, Unknown, ProblemKind
+
+/// The messages of https://protobuf.dev/programming-guides/encoding/.
+@ulak(package = "doc")
+class Test1 {
+    @field(1) a: i32
+}
+
+@ulak(package = "doc")
+class Test {
+    @field(1) a: i32
+    @field(2) b: String
+    @field(3) c: Option<Test1>
+    @field(4) d: String
+    @field(5) e: Vec<i32>
+    @field(6) f: Vec<i32>
+    @field(7, zigzag) g: i32
+    @field(8, value = 9) h: i8
+    @unknown rest: Unknown
+}
+
+fn read(s: str) -> Test { return protoDecode<Test>(&unhex(s)).unwrap() }
+
+fn problem(s: str) -> ProblemKind { return protoDecode<Test>(&unhex(s)).unwrapErr().kind }
+
+@test fn bytes() {
+    local v = Test()
+    v.a = 150
+    v.b = String("testing")
+    local inner = Test1()
+    inner.a = 150
+    v.c = Option.Some(inner)
+    v.e.push(3)
+    v.e.push(270)
+    v.e.push(86942)
+    v.g = -2
+    same(hex(&protoEncode(&v)).asStr(), "089601120774657374696e671a030896012a06038e029ea70538034000")
+    local back = read("089601120774657374696e671a030896012a06038e029ea7053803")
+    assert!(back.a == 150)
+    same(back.b.asStr(), "testing")
+    assert!(back.c.unwrap().a == 150)
+    assert!(*back.e.get(2) == 86942)
+    assert!(back.g == -2)
+    assert!(back.h as i32 == 9)
+    // A negative int32 has ten bytes.
+    v = Test()
+    v.a = -2
+    same(hex(&protoEncode(&v)).asStr(), "08feffffffffffffffff014000")
+}
+
+/// What an official parser takes, though no program writes it.
+@test fn lenient() {
+    assert!(*read("2803 288e02 289ea705").e.get(1) == 270)
+    assert!(read("2a0103 2804 2a0105").e.length() as i32 == 3)
+    assert!(read("0801 0802").a == 2)
+    same(hex(&protoEncode(&read("1a00 1a020805").c.unwrap())).asStr(), "0805")
+    assert!(read("08ffffffffffffffff7f").a == -1)
+    assert!(read("08 81 80 80 80 80 80 80 80 80 7e").a == 1)
+    // A value of another wire type is passed over.
+    assert!(read("0a0161 0d01020304 0805").a == 5)
+    // A group of an old program, and unknown fields, which come back behind the others.
+    same(hex(&protoEncode(&read("7b0801 7b7c 7c 9a0601ff 0801"))).asStr(), "080140097b08017b7c7c9a0601ff")
+}
+
+@test fn hostile() {
+    assert!(problem("08") == ProblemKind.Truncated)
+    assert!(problem("1205 61") == ProblemKind.Truncated)
+    assert!(problem("12ffffffffffffffffff01") == ProblemKind.Truncated)
+    assert!(problem("1a020801 1a0308") == ProblemKind.Truncated)
+    assert!(problem("1a0108 01") == ProblemKind.Truncated)
+    assert!(problem("2a0180") == ProblemKind.Truncated)
+    assert!(problem("08ffffffffffffffffffff01") == ProblemKind.Malformed)
+    assert!(problem("00") == ProblemKind.Malformed)
+    assert!(problem("0e") == ProblemKind.Malformed)
+    assert!(problem("7c") == ProblemKind.Malformed)
+    assert!(problem("7b 8401") == ProblemKind.Malformed)
+    assert!(problem("7b") == ProblemKind.Truncated)
+    assert!(problem("1201ff") == ProblemKind.BadText)
+    assert!(problem("40ac02") == ProblemKind.OutOfRange)
+    assert!(problem(String("7b").repeat(200).asStr()) == ProblemKind.LimitExceeded)
+}
+
+@test fn limits() {
+    local l = defaultLimits()
+    l.items = 3
+    assert!(protoDecodeWithin<Test>(&unhex("2a03010203"), &l).isOk())
+    assert!(protoDecodeWithin<Test>(&unhex("2a0401020304"), &l).isErr())
+    l.size = 2
+    assert!(protoDecodeWithin<Test>(&unhex("089601"), &l).isErr())
+}
+
+@test fn records() {
+    local catalog = parseProto("syntax = 'proto3'; message A { int32 a = 1; B b = 2; message B { repeated string c = 0x3; } }").unwrap()
+    assert!(catalog.find("A_B") != nil)
+    local r = Record(&catalog, "A")
+    r.set("a", 150)
+    same(hex(&protoEncodeRecord(&r)).asStr(), "089601")
+    assert!(protoDecodeRecord(&catalog, "A", &unhex("089601 1203 1a0161")).isOk())
+    assert!(protoDecodeRecord(&catalog, "A", &unhex("0896")).isErr())
+}
+#endif

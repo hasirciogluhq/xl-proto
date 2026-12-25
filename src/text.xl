@@ -1,0 +1,256 @@
+// The definitions of a catalog as `.proto` files, for programs in other languages (https://protobuf.dev/programming-guides/proto3/).
+//
+// There is one file for each package. What Protobuf cannot say (defaults, `min`, `max`, `pattern`, 8 and 16 bits) stands in a
+// comment at the field.
+from "std" import String, Vec, format
+from "github.com/hasirciogluhq/xl-ulak" import Catalog, Ulak, Field, Type, Kind, ZIGZAG, FIXED, BYTES, EXPANDED
+from "names" import upperSnake, unique, has, among
+from "known" import knownPath
+
+/// A `.proto` file. Others import it by `path`: `app/v1.proto` for the package `app.v1`.
+export class ProtoFile {
+    path: String
+    text: String
+
+    fn init(self, path: str, text: str) {
+        self.path = String(path)
+        self.text = String(text)
+    }
+
+    fn clone(self) -> ProtoFile { return ProtoFile(self.path.asStr(), self.text.asStr()) }
+}
+
+fn pathOf(package: str) -> String {
+    if package.len == 0 { return String("messages.proto") }
+    local out = String(package).replaceAll(".", "/")
+    out.append(".proto")
+    return out
+}
+
+/// The built-in file a type is in, else empty.
+fn builtIn(u: *Ulak) -> String { return u.package.equals("google.protobuf") ? knownPath(u.name.asStr()) : String() }
+
+/// One file for each package of the catalog, in the order the catalog names them. The built-in types of Google are imported.
+export fn protoFiles(catalog: *Catalog) -> Vec<ProtoFile> {
+    local packages = Vec<String>()
+    local out = Vec<ProtoFile>()
+    for i in 0..catalog.length() {
+        local u = catalog.at(i)
+        local package = u.package.asStr()
+        if builtIn(u).length() > 0 || has(&packages, package) { continue }
+        packages.push(String(package))
+        out.push(ProtoFile(pathOf(package).asStr(), fileOf(catalog, package).asStr()))
+    }
+    return out
+}
+
+/// The entry of a map that Protobuf can say as `map<K, V>`: the key is a whole number, a bool or a text, and neither part has
+/// something a map cannot say.
+fn mapEntry(catalog: *Catalog, u: *Ulak, t: *Type) -> *Ulak {
+    if !t.map { return nil }
+    local entry = catalog.resolve(u, &t.name)
+    if entry == nil || entry.fields.length() != 2 { return nil }
+    local key = entry.fieldNumbered(1)
+    local value = entry.fieldNumbered(2)
+    if key == nil || value == nil || !key.ty.isPlain() || !value.ty.isPlain() || key.ty.hasDefault || value.ty.hasDefault { return nil }
+    local k = key.ty.kind
+    if k == Kind.Named || k == Kind.F32 || k == Kind.F64 || key.ty.has(BYTES) { return nil }
+    return entry
+}
+
+/// True when `u` is only there as the entry of maps, which stand in the file as `map<K, V>`.
+fn onlyEntry(catalog: *Catalog, u: *Ulak) -> bool {
+    local used = false
+    for i in 0..catalog.length() {
+        local owner = catalog.at(i)
+        for f in owner.fields {
+            if f.ty.kind != Kind.Named || catalog.resolve(owner, &f.ty.name) != u { continue }
+            if mapEntry(catalog, owner, &f.ty) == nil { return false }
+            used = true
+        }
+    }
+    return used
+}
+
+fn fileOf(catalog: *Catalog, package: str) -> String {
+    local body = String()
+    local imports = Vec<String>()
+    for i in 0..catalog.length() {
+        local u = catalog.at(i)
+        if !u.package.equals(package) || builtIn(u).length() > 0 || onlyEntry(catalog, u) { continue }
+        body.push(b'\n')
+        if u.isEnum() { putEnum(&body, u) } else { putMessage(&body, catalog, u, &imports) }
+    }
+    local out = String("syntax = \"proto3\";\n")
+    if package.len > 0 { out.append(format("\npackage {};\n", package)) }
+    for path, i in imports { out.append(format("{}import \"{}\";\n", i == 0 ? "\n" : "", path.asStr())) }
+    out.append(&body)
+    return out
+}
+
+/// Members of an enum share their names with everything in the package, so each starts with the name of the enum. The first
+/// one must be 0.
+fn putEnum(out: *String, u: *Ulak) {
+    out.append(format("enum {} {{\n", u.name.asStr()))
+    local prefix = upperSnake(u.name.asStr())
+    prefix.push(b'_')
+    local taken = Vec<String>()
+    local lines = String()
+    local zero = String()
+    local same = false
+    for m, i in u.members {
+        local name = m.name.clone()
+        if !name.startsWith(prefix.asStr()) {
+            name = prefix.clone()
+            name.append(upperSnake(m.name.asStr()))
+        }
+        for j in 0..i { same = same || u.members.get(j).number == m.number }
+        local line = format("  {} = {};\n", unique(&taken, &name).asStr(), m.number)
+        if m.number == 0 && zero.length() == 0 { zero = line } else { lines.append(&line) }
+    }
+    if zero.length() == 0 {
+        prefix.append("UNSPECIFIED")
+        zero = format("  {} = 0;\n", unique(&taken, &prefix).asStr())
+    }
+    if same { out.append("  option allow_alias = true;\n") }
+    out.append(&zero)
+    out.append(&lines)
+    out.append("}\n")
+}
+
+fn putMessage(out: *String, catalog: *Catalog, u: *Ulak, imports: *Vec<String>) {
+    out.append(format("message {} {{\n", u.name.asStr()))
+    for r, i in u.reserved {
+        out.append(i == 0 ? "  reserved " : ", ")
+        out.append(r.low == r.high ? format("{}", r.low) : format("{} to {}", r.low, r.high))
+        if i + 1 == u.reserved.length() { out.append(";\n") }
+    }
+    local groups = Vec<String>()
+    for f in u.fields {
+        if f.ty.group.length() == 0 {
+            putField(out, "  ", catalog, u, f, imports)
+            continue
+        }
+        // The members of a oneof stand together, where the first one is.
+        local group = f.ty.group.asStr()
+        if has(&groups, group) { continue }
+        groups.push(String(group))
+        out.append(format("  oneof {}{} {{\n", group, u.fieldNamed(group) != nil ? "_oneof" : ""))
+        for other in u.fields {
+            if other.ty.group.equals(group) { putField(out, "    ", catalog, u, other, imports) }
+        }
+        out.append("  }\n")
+    }
+    out.append("}\n")
+}
+
+fn putField(out: *String, indent: str, catalog: *Catalog, u: *Ulak, f: *Field, imports: *Vec<String>) {
+    local t = &f.ty
+    local entry = mapEntry(catalog, u, t)
+    out.append(indent)
+    if entry != nil {
+        local key = typeName(catalog, entry, &entry.fieldNumbered(1).ty, u, imports)
+        local value = typeName(catalog, entry, &entry.fieldNumbered(2).ty, u, imports)
+        out.append(format("map<{}, {}>", key.asStr(), value.asStr()))
+    } else {
+        // A field with a default is written when it is zero, and only `optional` makes the other side do the same.
+        if t.list { out.append("repeated ") } else if t.optional || t.hasDefault { out.append("optional ") }
+        out.append(typeName(catalog, u, t, u, imports))
+    }
+    out.append(format(" {} = {}", f.name.asStr(), f.number))
+    local apart = t.list && t.has(EXPANDED) && isPackable(catalog, u, t)
+    if apart || t.deprecated {
+        out.append(format(" [{}{}{}]", apart ? "packed = false" : "", apart && t.deprecated ? ", " : "", t.deprecated ? "deprecated = true" : ""))
+    }
+    out.push(b';')
+    putNote(out, t)
+    out.push(b'\n')
+}
+
+fn isPackable(catalog: *Catalog, u: *Ulak, t: *Type) -> bool {
+    if t.kind != Kind.Named { return t.kind != Kind.Text }
+    local target = catalog.resolve(u, &t.name)
+    return target != nil && target.isEnum()
+}
+
+/// What only the rules of the message say, as a comment.
+fn putNote(out: *String, t: *Type) {
+    local notes = Vec<String>()
+    if t.kind == Kind.I8 || t.kind == Kind.U8 { notes.push(String("8 bits")) }
+    if t.kind == Kind.I16 || t.kind == Kind.U16 { notes.push(String("16 bits")) }
+    if t.low.length() > 0 { notes.push(format("min {}", t.low.asStr())) }
+    if t.high.length() > 0 { notes.push(format("max {}", t.high.asStr())) }
+    if t.regex.length() > 0 { notes.push(format("matches {}", oneLine(&t.regex).asStr())) }
+    if t.hasDefault { notes.push(t.kind == Kind.Text ? format("\"{}\" when missing", oneLine(&t.fallback).asStr()) : format("{} when missing", t.fallback.asStr())) }
+    for n, i in notes {
+        out.append(i == 0 ? "  // " : ", ")
+        out.append(n)
+    }
+}
+
+fn oneLine(s: *String) -> String { return s.replaceAll("\n", "\\n").replaceAll("\r", "\\r") }
+
+/// The type of a field of `owner` as `user` writes it.
+fn typeName(catalog: *Catalog, owner: *Ulak, t: *Type, user: *Ulak, imports: *Vec<String>) -> String {
+    local k = t.kind
+    if k == Kind.Named {
+        local target = catalog.resolve(owner, &t.name)
+        if target == nil { return t.name.clone() }
+        local path = builtIn(target)
+        if target.package.equals(&user.package) && path.length() == 0 { return target.name.clone() }
+        if path.length() == 0 { path = pathOf(target.package.asStr()) }
+        if !has(imports, path.asStr()) { imports.push(path) }
+        // With the dot in front it is the full name wherever it stands.
+        return format(".{}", target.fullName().asStr())
+    }
+    if k == Kind.Text { return String(t.has(BYTES) ? "bytes" : "string") }
+    if k == Kind.Bool { return String("bool") }
+    if k == Kind.F32 { return String("float") }
+    if k == Kind.F64 { return String("double") }
+    local wide = k == Kind.I64 || k == Kind.U64
+    if k as u32 >= Kind.U8 as u32 {
+        if t.has(FIXED) { return String(wide ? "fixed64" : "fixed32") }
+        return String(wide ? "uint64" : "uint32")
+    }
+    if t.has(FIXED) { return String(wide ? "sfixed64" : "sfixed32") }
+    if t.has(ZIGZAG) { return String(wide ? "sint64" : "sint32") }
+    return String(wide ? "int64" : "int32")
+}
+
+#if test
+from "std/testing" import assert
+from "testing" import same
+from "../test/shop" import Order
+from "parse" import parseProtoFiles
+from "github.com/hasirciogluhq/xl-ulak" import modelOf, namedType, i32Type
+
+@test fn thereAndBack() {
+    local catalog = modelOf<Order>()
+    local files = protoFiles(&catalog)
+    assert!(files.length() == 1)
+    same(files.get(0).path.asStr(), "shop/v1.proto")
+    local s = &files.get(0).text
+    for part in ["import \"google/protobuf/timestamp.proto\";", "  reserved 3, 8 to 10;", "  map<string, Order_Line> by_sku = 5;",
+        "  oneof payment {\n    string card = 6;\n    bytes token = 7;\n    sint64 credit = 11;", "  STATE_UNSPECIFIED = 0;\n  STATE_OPEN = 1;",
+        "  repeated sint32 moves = 13 [packed = false, deprecated = true];", "  optional .google.protobuf.Timestamp created = 14;"] {
+        if !s.contains(*part) { same(s.asStr(), *part) }
+    }
+    // Reading it again gives the same text.
+    local again = parseProtoFiles(&files).unwrap()
+    same(protoFiles(&again).get(0).text.asStr(), s.asStr())
+}
+
+/// What Protobuf has no words for.
+@test fn notesAndPackages() {
+    local catalog = Catalog()
+    catalog.add(Ulak("Level").package("a.b").member(3, "High").member(1, "Low").build())
+    catalog.add(Ulak("One").package("a")
+        .field(1, "level", namedType("a.b.Level"))
+        .field(2, "age", i32Type().default(18).min(1).max(150))
+        .field(3, "list", i32Type().list().expanded())
+        .build())
+    local files = protoFiles(&catalog)
+    same(files.get(0).text.asStr(), "syntax = \"proto3\";\n\npackage a.b;\n\nenum Level {\n  LEVEL_UNSPECIFIED = 0;\n  LEVEL_HIGH = 3;\n  LEVEL_LOW = 1;\n}\n")
+    same(files.get(1).text.asStr(), "syntax = \"proto3\";\n\npackage a;\n\nimport \"a/b.proto\";\n\nmessage One {\n  .a.b.Level level = 1;\n  optional int32 age = 2;  // min 1, max 150, 18 when missing\n  repeated int32 list = 3 [packed = false];\n}\n")
+}
+#endif

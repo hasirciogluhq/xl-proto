@@ -1,0 +1,25 @@
+name: ci
+
+# Runs test/run.sh on Linux and Windows (https://hasirciogluhq.github.io/xlang-docs/compiler/ci/), and holds the package against the
+# Protobuf library of Google, which only this test uses.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: hasirciogluhq/xlang/.github/workflows/xl-ci.yml@ci-v0
+    with:
+      run: test/run.sh
+  google:
+    uses: hasirciogluhq/xlang/.github/workflows/xl-ci.yml@ci-v0
+    with:
+      runners: '["ubuntu-24.04"]'
+      run: |
+        python3 -m venv "$RUNNER_TEMP/peer"
+        "$RUNNER_TEMP/peer/bin/pip" install -q grpcio-tools==1.86.1
+        PEER="$RUNNER_TEMP/peer/bin/python" test/run.sh

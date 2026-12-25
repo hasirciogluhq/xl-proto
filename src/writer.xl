@@ -1,0 +1,130 @@
+// The Protobuf wire format, written (https://protobuf.dev/programming-guides/encoding/).
+//
+// A field is a key, `number * 8 + wire type`, and its value. A list of numbers is packed: one block of values behind one key.
+// Every other list has a key for each element. Unknown fields go behind the known ones, as the official libraries do it.
+from "std" import String
+from "github.com/hasirciogluhq/xl-ulak" import ulakPut, putVarint, putFixed, openLength, closeLength, zigzag, Shape, ZIGZAG, FIXED, EXPANDED, Unknown
+
+/// What `Unknown.format` says for Protobuf fields.
+export const FORMAT_PROTO: u8 = 2
+
+export define WIRE_VARINT = 0
+export define WIRE_FIXED8 = 1
+export define WIRE_BLOCK = 2
+export define WIRE_GROUP = 3
+export define WIRE_GROUP_END = 4
+export define WIRE_FIXED4 = 5
+
+export struct WriteFrame {
+    /// The place of the length and of the key.
+    at: usize
+    key: usize
+    /// The list and the unknown fields around the message.
+    list: u32
+    packed: bool
+    extra: *Unknown
+}
+
+export class ProtoWriter {
+    out: String
+    /// The number of the list whose elements are being written.
+    list: u32
+    packed: bool
+    extra: *Unknown
+
+    fn init(self) {
+        self.out = String()
+        self.list = 0
+        self.packed = false
+        self.extra = nil
+    }
+
+    fn field<T>(self, n: u32, p: *T, o: u32) { ulakPut(self, n, p, o) }
+
+    /// The key of field `n`, or of an element of the current list for 0. A packed element has none.
+    fn key(self, n: u32, wire: u64) {
+        if n == 0 && self.packed { return }
+        putVarint(&self.out, (n == 0 ? self.list : n) as u64 << 3 | wire)
+    }
+
+    fn fixed(self, n: u32, v: u64, bits: u32) {
+        self.key(n, bits == 64 ? WIRE_FIXED8 as u64 : WIRE_FIXED4 as u64)
+        putFixed(&self.out, v, bits == 64 ? 8 : 4)
+    }
+
+    /// `int32` and `int64` write a negative number as 64 bits: ten bytes. `zigzag` (`sint32`, `sint64`) keeps it short.
+    fn int(self, n: u32, v: i64, bits: u32, o: u32) {
+        if (o & FIXED) != 0 { return self.fixed(n, v as u64, bits) }
+        self.key(n, WIRE_VARINT as u64)
+        putVarint(&self.out, (o & ZIGZAG) != 0 ? zigzag(v) : v as u64)
+    }
+
+    fn uint(self, n: u32, v: u64, bits: u32, o: u32) {
+        if (o & FIXED) != 0 { return self.fixed(n, v, bits) }
+        self.key(n, WIRE_VARINT as u64)
+        putVarint(&self.out, v)
+    }
+
+    fn enumNumber(self, n: u32, v: i32) { self.int(n, v as i64, 32, 0) }
+
+    fn flag(self, n: u32, v: bool) { self.uint(n, v ? 1 : 0, 8, 0) }
+
+    fn float(self, n: u32, bits: u32) { self.fixed(n, bits as u64, 32) }
+
+    fn double(self, n: u32, bits: u64) { self.fixed(n, bits, 64) }
+
+    fn block(self, n: u32, s: *String) {
+        self.key(n, WIRE_BLOCK as u64)
+        putVarint(&self.out, s.length() as u64)
+        self.out.append(s)
+    }
+
+    fn open(self, n: u32) -> WriteFrame {
+        local f = WriteFrame { at: 0, key: self.out.length(), list: self.list, packed: self.packed, extra: self.extra }
+        self.key(n, WIRE_BLOCK as u64)
+        f.at = openLength(&self.out)
+        self.extra = nil
+        return f
+    }
+
+    fn close(self, f: *WriteFrame, leaveOut: bool) {
+        self.finish()
+        if leaveOut && self.out.length() == f.at + 1 {
+            self.out.len = f.key
+            self.out.ptr[f.key] = 0
+        } else {
+            closeLength(&self.out, f.at)
+        }
+        self.list = f.list
+        self.packed = f.packed
+        self.extra = f.extra
+    }
+
+    fn list(self, n: u32, shape: Shape, o: u32) -> WriteFrame {
+        local f = WriteFrame { at: 0, key: 0, list: self.list, packed: self.packed, extra: self.extra }
+        self.list = n
+        self.packed = false
+        if shape != Shape.Block && (o & EXPANDED) == 0 {
+            self.key(n, WIRE_BLOCK as u64)
+            f.at = openLength(&self.out)
+            self.packed = true
+        }
+        return f
+    }
+
+    fn closeList(self, f: *WriteFrame) {
+        if self.packed { closeLength(&self.out, f.at) }
+        self.list = f.list
+        self.packed = f.packed
+    }
+
+    fn keep(self, u: *Unknown) {
+        if u.format == FORMAT_PROTO { self.extra = u }
+    }
+
+    fn finish(self) {
+        if self.extra == nil { return }
+        for f in self.extra.fields { self.out.append(&f.raw) }
+        self.extra = nil
+    }
+}
